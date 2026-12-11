@@ -95,6 +95,15 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn from_cli(cli: &CliArgs) -> anyhow::Result<Self> {
+        let mut config = match cli.config.as_deref() {
+            Some(path) => Self::from_file(Path::new(path))?,
+            None => Self::default(),
+        };
+        config.merge_cli(cli);
+        Ok(config)
+    }
+
     pub fn from_file(path: &Path) -> anyhow::Result<Self> {
         let content = fs::read_to_string(path)?;
         let config: Config = serde_yaml::from_str(&content)?;
@@ -106,14 +115,14 @@ impl Config {
         if cli.interface.is_some() {
             self.interface = cli.interface.clone();
         }
-        if cli.port != 3000 {
-            self.port = cli.port;
+        if let Some(port) = cli.port {
+            self.port = port;
         }
-        if cli.db_path != "traffic.db" {
-            self.db_path = cli.db_path.clone();
+        if let Some(db_path) = &cli.db_path {
+            self.db_path.clone_from(db_path);
         }
-        if cli.connection_timeout != 60 {
-            self.connection_timeout = cli.connection_timeout;
+        if let Some(connection_timeout) = cli.connection_timeout {
+            self.connection_timeout = connection_timeout;
         }
         if cli.quiet {
             self.quiet = true;
@@ -121,8 +130,8 @@ impl Config {
         if cli.data_retention.is_some() {
             self.data_retention_seconds = cli.data_retention;
         }
-        if cli.aggregation_window != 0 {
-            self.aggregation_window_seconds = cli.aggregation_window;
+        if let Some(aggregation_window) = cli.aggregation_window {
+            self.aggregation_window_seconds = aggregation_window;
         }
         if cli.resolve_dns {
             self.resolve_dns = true;
@@ -164,21 +173,21 @@ pub struct CliArgs {
     #[arg(short, long)]
     pub interface: Option<String>,
 
-    /// Port to serve the API on.
-    #[arg(short, long, default_value_t = 3000)]
-    pub port: u16,
+    /// Port to serve the API on (default: 3000).
+    #[arg(short, long)]
+    pub port: Option<u16>,
 
-    /// SQLite database path.
-    #[arg(long, default_value = "traffic.db")]
-    pub db_path: String,
+    /// SQLite database path (default: traffic.db).
+    #[arg(long)]
+    pub db_path: Option<String>,
 
     /// Path to YAML config file.
     #[arg(short, long)]
     pub config: Option<String>,
 
-    /// Connection timeout in seconds for stale cleanup.
-    #[arg(long, default_value_t = 60)]
-    pub connection_timeout: u64,
+    /// Connection timeout in seconds for stale cleanup (default: 60).
+    #[arg(long)]
+    pub connection_timeout: Option<u64>,
 
     /// Quiet mode (suppress non-error logs).
     #[arg(short = 'q', long)]
@@ -188,9 +197,9 @@ pub struct CliArgs {
     #[arg(long)]
     pub data_retention: Option<u64>,
 
-    /// Aggregation window in seconds (0 = disabled, store raw events).
-    #[arg(long, default_value_t = 0)]
-    pub aggregation_window: u64,
+    /// Aggregation window in seconds (default: 0, store raw events).
+    #[arg(long)]
+    pub aggregation_window: Option<u64>,
 
     /// Enable reverse DNS resolution for IP addresses.
     #[arg(long)]
@@ -303,6 +312,57 @@ mod tests {
         assert_eq!(config.connection_timeout, 60);
         assert!(config.deep_inspect);
         assert_eq!(config.allowed_ips, vec!["10.0.0.0/8"]);
+    }
+
+    #[test]
+    fn explicit_cli_defaults_override_yaml() {
+        use std::io::Write;
+
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "port: 4321\ndb_path: configured.sqlite\nconnection_timeout: 15\naggregation_window_seconds: 30"
+        )
+        .unwrap();
+
+        let cases = [
+            (
+                vec![
+                    "--port",
+                    "3000",
+                    "--db-path",
+                    "traffic.db",
+                    "--connection-timeout",
+                    "60",
+                    "--aggregation-window",
+                    "0",
+                ],
+                true,
+                (3000, "traffic.db", 60, 0),
+            ),
+            (vec![], true, (4321, "configured.sqlite", 15, 30)),
+            (vec![], false, (3000, "traffic.db", 60, 0)),
+        ];
+
+        for (flags, use_yaml, expected) in cases {
+            let mut args = vec!["ayaflow"];
+            if use_yaml {
+                args.extend(["--config", file.path().to_str().unwrap()]);
+            }
+            args.extend(flags);
+
+            let config = Config::from_cli(&CliArgs::parse_from(args)).unwrap();
+
+            assert_eq!(
+                (
+                    config.port,
+                    config.db_path.as_str(),
+                    config.connection_timeout,
+                    config.aggregation_window_seconds,
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

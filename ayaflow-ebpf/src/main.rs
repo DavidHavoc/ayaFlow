@@ -4,9 +4,11 @@
 
 use aya_ebpf::{
     bindings::{__sk_buff, TC_ACT_PIPE},
+    helpers::bpf_skb_load_bytes,
     macros::map,
     maps::{Array, RingBuf},
     programs::TcContext,
+    EbpfContext,
 };
 use ayaflow_common::{ipv4_mapped, PacketEvent, PayloadEvent, MAX_PAYLOAD_LEN};
 use core::ptr;
@@ -99,7 +101,17 @@ fn classify_ipv4(ctx: &TcContext, direction: u8, ip_start: usize, data_end: usiz
     let src_addr = ipv4_mapped(src_addr_raw);
     let dst_addr = ipv4_mapped(dst_addr_raw);
 
-    classify_transport(ctx, direction, proto, src_addr, dst_addr, 4, pkt_len, ip_end, data_end)
+    classify_transport(
+        ctx,
+        direction,
+        proto,
+        src_addr,
+        dst_addr,
+        4,
+        pkt_len,
+        EthHdr::LEN + Ipv4Hdr::LEN,
+        data_end,
+    )
 }
 
 /// Parse and emit events for IPv6 packets.
@@ -123,7 +135,17 @@ fn classify_ipv6(ctx: &TcContext, direction: u8, ip_start: usize, data_end: usiz
         ptr::read_unaligned(ptr::addr_of!((*ip_hdr).dst_addr) as *const [u8; 16])
     };
 
-    classify_transport(ctx, direction, proto, src_addr, dst_addr, 6, pkt_len, ip_end, data_end)
+    classify_transport(
+        ctx,
+        direction,
+        proto,
+        src_addr,
+        dst_addr,
+        6,
+        pkt_len,
+        EthHdr::LEN + Ipv6Hdr::LEN,
+        data_end,
+    )
 }
 
 /// Shared transport-layer (TCP/UDP) parsing and event emission for both IPv4
@@ -137,9 +159,10 @@ fn classify_transport(
     dst_addr: [u8; 16],
     addr_type: u8,
     pkt_len: u32,
-    transport_start: usize,
+    transport_offset: usize,
     data_end: usize,
 ) -> i32 {
+    let transport_start = ctx.data() + transport_offset;
     let (src_port, dst_port, payload_offset) = match proto {
         IpProto::Tcp => {
             let tcp_end = transport_start + TcpHdr::LEN;
@@ -154,7 +177,7 @@ fn classify_transport(
             // TCP data offset is stored in doff(), measured in 32-bit words.
             let doff = unsafe { (*tcp_hdr).doff() };
             let tcp_header_len = doff as usize * 4;
-            (sport, dport, transport_start + tcp_header_len)
+            (sport, dport, transport_offset + tcp_header_len)
         }
         IpProto::Udp => {
             let udp_end = transport_start + UdpHdr::LEN;
@@ -166,7 +189,7 @@ fn classify_transport(
                 u16::from_be(unsafe { ptr::read_unaligned(ptr::addr_of!((*udp_hdr).source)) });
             let dport =
                 u16::from_be(unsafe { ptr::read_unaligned(ptr::addr_of!((*udp_hdr).dest)) });
-            (sport, dport, udp_end)
+            (sport, dport, transport_offset + UdpHdr::LEN)
         }
         _ => return TC_ACT_PIPE,
     };
@@ -196,7 +219,18 @@ fn classify_transport(
     if wants_payload {
         if let Some(flag) = unsafe { CONFIG.get(0) } {
             if *flag == 1 {
-                emit_payload(ctx, src_addr, dst_addr, addr_type, src_port, dst_port, proto as u8, direction, pkt_len, payload_offset, data_end);
+                emit_payload(
+                    ctx,
+                    src_addr,
+                    dst_addr,
+                    addr_type,
+                    src_port,
+                    dst_port,
+                    proto as u8,
+                    direction,
+                    pkt_len,
+                    payload_offset,
+                );
             }
         }
     }
@@ -204,12 +238,10 @@ fn classify_transport(
     TC_ACT_PIPE
 }
 
-/// Copy up to MAX_PAYLOAD_LEN bytes of L7 payload into the PAYLOAD_EVENTS
-/// ring buffer.  All bounds are checked against `data_end` to satisfy the
-/// eBPF verifier.
+/// Copy up to MAX_PAYLOAD_LEN bytes, including payload in non-linear skb fragments.
 #[inline(always)]
 fn emit_payload(
-    _ctx: &TcContext,
+    ctx: &TcContext,
     src_addr: [u8; 16],
     dst_addr: [u8; 16],
     addr_type: u8,
@@ -219,28 +251,29 @@ fn emit_payload(
     direction: u8,
     pkt_len: u32,
     payload_offset: usize,
-    data_end: usize,
 ) {
-    // Verify there is at least 1 byte of payload.
-    if payload_offset >= data_end {
+    // data_end bounds direct access to the linear head. The skb length also
+    // counts fragments that bpf_skb_load_bytes can read.
+    let payload_offset = payload_offset as u32;
+    let skb_len = ctx.len();
+    if skb_len <= payload_offset {
         return;
     }
-
-    let available = data_end - payload_offset;
-    let copy_len = if available > MAX_PAYLOAD_LEN {
-        MAX_PAYLOAD_LEN
-    } else {
-        available
-    };
-
-    // Bounds-check the range we are about to read.
-    if payload_offset + copy_len > data_end {
-        return;
-    }
+    // Clamp a zero-based length so the verifier can see that the helper's
+    // length argument is at least one, even when the offset is variable.
+    let copy_len = (skb_len - payload_offset - 1).min(MAX_PAYLOAD_LEN as u32 - 1) + 1;
 
     if let Some(mut buf) = PAYLOAD_EVENTS.reserve::<PayloadEvent>(0) {
         let p = buf.as_mut_ptr() as *mut PayloadEvent;
         unsafe {
+            let payload = ptr::addr_of_mut!((*p).payload);
+            ptr::write(payload, [0; MAX_PAYLOAD_LEN]);
+            if bpf_skb_load_bytes(ctx.as_ptr().cast(), payload_offset, payload.cast(), copy_len) != 0
+            {
+                buf.discard(0);
+                return;
+            }
+
             ptr::write(ptr::addr_of_mut!((*p).src_addr), src_addr);
             ptr::write(ptr::addr_of_mut!((*p).dst_addr), dst_addr);
             ptr::write(ptr::addr_of_mut!((*p).src_port), src_port);
@@ -252,32 +285,6 @@ fn emit_payload(
             ptr::write(ptr::addr_of_mut!((*p).pkt_len), pkt_len);
             ptr::write(ptr::addr_of_mut!((*p).payload_len), copy_len as u16);
             ptr::write(ptr::addr_of_mut!((*p)._pad2), [0u8; 2]);
-
-            // Zero the payload buffer first, then copy actual bytes.
-            // Using a bounded loop that the verifier can unroll/verify.
-            let payload_dst = ptr::addr_of_mut!((*p).payload) as *mut u8;
-            let payload_src = payload_offset as *const u8;
-
-            // Zero the full buffer.
-            let mut i: usize = 0;
-            while i < MAX_PAYLOAD_LEN {
-                *payload_dst.add(i) = 0;
-                i += 1;
-            }
-
-            // Copy the actual payload bytes.  The verifier needs the
-            // copy_len bound to be provably <= MAX_PAYLOAD_LEN.
-            i = 0;
-            while i < copy_len && i < MAX_PAYLOAD_LEN {
-                // Re-verify pointer is within packet bounds on each iteration
-                // to satisfy the eBPF verifier.
-                let src_ptr = payload_src.add(i);
-                if (src_ptr as usize) + 1 > data_end {
-                    break;
-                }
-                *payload_dst.add(i) = ptr::read_unaligned(src_ptr);
-                i += 1;
-            }
         }
         buf.submit(0);
     }

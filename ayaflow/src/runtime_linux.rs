@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -21,14 +21,7 @@ use crate::state::{self, PacketMetadata};
 use crate::storage;
 
 pub async fn run() -> anyhow::Result<()> {
-    let cli = CliArgs::parse();
-
-    let mut config = if let Some(ref config_path) = cli.config {
-        Config::from_file(Path::new(config_path))?
-    } else {
-        Config::default()
-    };
-    config.merge_cli(&cli);
+    let config = Config::from_cli(&CliArgs::parse())?;
 
     init_logging(config.quiet);
 
